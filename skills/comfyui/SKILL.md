@@ -30,7 +30,8 @@ If these tools are missing, tell the user to install the extension (`comfyui.ts`
 
 4. **Discover exact signatures.** `comfy_list_nodes { filter: "sampler" }` etc., then `comfy_node_details { node_names: [...] }` for every node you plan to use. Never guess an input name, type, or COMBO value — the server's own spec is the truth. Node roles and common gotchas: [references/node-catalog.md](references/node-catalog.md).
 
-5. **Write the graph in API format.** Keys are your node ids (`"3"`, `"4"`, ...); a link is `["<sourceNodeId>", <outputSlot>]` where the slot indexes into the source node's `output` array (e.g. `["3", 0]` is the first output). Widgets are plain scalars. Rules: every required input present, at least one sink node (`SaveImage`, `PreviewImage`, `SaveAnimatedWEBP`), `batch_size: 1` unless asked, random `seed` in 0..2^64-1 unless the user gave one.
+5. **Write the graph in API format.** Keys are your node ids (`"3"`, `"4"`, ...); a link is `["<sourceNodeId>", <outputSlot>]` where the slot indexes into the source node's `output` array (e.g. `["3", 0]` is the first output). Widgets are plain scalars. Rules: every required input present, at least one sink node (`SaveImage`, `PreviewImage`, `SaveAnimatedWEBP`), `batch_size: 1` unless asked.
+- **Seed:** if the request mentions a seed (e.g. "… seed 42"), put that exact number in every sampler's `seed` / `noise_seed` input. Otherwise pick a random seed in 0..2^64-1 and **report it in your reply** — same seed + same graph = same image, and the user can reuse or tweak it ("same but seed 43").
 
 6. **Validate → fix → run → deliver.**
    - `comfy_validate_graph { graph }` — fix every `ERROR:` line and re-validate until `VALID`. Warnings (type mismatch, no sink) are acceptable only if intentional.
