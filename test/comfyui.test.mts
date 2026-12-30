@@ -183,9 +183,8 @@ const ctx: any = {
 			notifications.push({ message: m, level });
 		},
 	},
-	sendUserMessage: async (text: string) => {
-		sentMessages.push(text);
-	},
+	// note: Pi 1.12 has sendUserMessage on the ExtensionAPI (pi), not on ctx — the
+	// extension falls back accordingly; the harness provides it on pi below
 };
 
 before(async () => {
@@ -199,6 +198,9 @@ before(async () => {
 		},
 		on: (ev: string, fn: Function) => {
 			events[ev] = fn;
+		},
+		sendUserMessage: async (text: string) => {
+			sentMessages.push(text);
 		},
 	};
 	tools = {};

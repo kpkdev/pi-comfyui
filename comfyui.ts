@@ -862,7 +862,19 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify("Usage: /comfy <what to generate> — e.g. /comfy a watercolor cat on a windowsill, 1024px", "warning");
 				return;
 			}
-			await (ctx as unknown as { sendUserMessage: (text: string) => Promise<void> }).sendUserMessage(
+			// Pi >= 1.12 exposes sendUserMessage on the ExtensionAPI; newer builds also on the command ctx.
+			const sendUserMessage =
+				(pi as unknown as { sendUserMessage?: (t: string) => Promise<void> }).sendUserMessage?.bind(pi) ??
+				(ctx as unknown as { sendUserMessage?: (t: string) => Promise<void> }).sendUserMessage?.bind(ctx);
+			if (!sendUserMessage) {
+				ctx.ui.notify(
+					"This Pi version cannot inject messages from extensions — just type your request normally " +
+						"(or use /skill:comfyui <prompt>)",
+					"warning",
+				);
+				return;
+			}
+			await sendUserMessage(
 				`[comfyui skill] Handle this ComfyUI request end-to-end — pick the model, pipeline, and parameters yourself; ` +
 					`discover node signatures with comfy_list_nodes / comfy_node_details; validate with comfy_validate_graph; ` +
 					`run with comfy_run_graph; return the /view URLs. Request: ${prompt}`,
