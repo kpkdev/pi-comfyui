@@ -535,6 +535,17 @@ test("/comfy-init with a valid URL retargets the extension and re-warms the cach
 	assert.match(notifications.at(-1)!.message, /connected to http:\/\/comfy\.test:8188/);
 });
 
+test("/comfy-init accepts a leading 'url' keyword", async () => {
+	resetState();
+	await commands["comfy-init"].handler("url http://keyword-server:7777/", ctx);
+	assert.equal(notifications.at(-1)!.level, "success");
+	assert.match(notifications.at(-1)!.message, /connected to http:\/\/keyword-server:7777/);
+	state.requestedUrls = [];
+	await call("comfy_list_nodes", { filter: "sampler" });
+	assert.ok(state.requestedUrls.every((u) => u.startsWith("http://keyword-server:7777/")));
+	await commands["comfy-init"].handler("http://comfy.test:8188", ctx);
+});
+
 test("/comfy-init with an invalid URL is rejected and keeps the old URL", async () => {
 	resetState();
 	await commands["comfy-init"].handler("not-a-url", ctx);

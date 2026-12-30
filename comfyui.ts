@@ -826,7 +826,8 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 			"clears the node cache, re-fetches /object_info and updates the status line. Without arguments, shows the " +
 			"current server URL. For a permanent setting across Pi sessions, use the COMFYUI_URL env var instead.",
 		handler: async (args, ctx) => {
-			const raw = args.trim();
+			// tolerate a leading "url" keyword: "/comfy-init url http://…" and "/comfy-init http://…" both work
+			const raw = args.trim().replace(/^url\s+/i, "");
 			if (!raw) {
 				ctx.ui.notify(
 					`ComfyUI: currently ${COMFYUI_URL} — usage: /comfy-init <url> (e.g. /comfy-init http://192.168.100.26:8188)`,
