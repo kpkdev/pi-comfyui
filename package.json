@@ -1,0 +1,13 @@
+{
+  "name": "pi-comfyui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "ComfyUI extension for the Pi coding agent (single-file, loaded via jiti — package.json exists only for the test suite)",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "typebox": "*"
+  }
+}

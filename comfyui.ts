@@ -6,7 +6,8 @@
  * workflow format).
  *
  * Install: copy to ~/.pi/agent/extensions/comfyui.ts, then /reload in Pi.
- * Config:  COMFYUI_URL env var (default http://127.0.0.1:8188).
+ * Config:  COMFYUI_URL env var (default http://127.0.0.1:8188),
+ *          COMFYUI_API_KEY env var for servers started with an API key.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -16,7 +17,10 @@ import { Type } from "typebox";
 // Configuration and module state
 // ---------------------------------------------------------------------------
 
-const COMFYUI_URL = (process.env.COMFYUI_URL ?? "http://127.0.0.1:8188").replace(/\/+$/, "");
+// Mutable so /comfy-init can retarget the extension at runtime; the COMFYUI_URL
+// env var only provides the initial value.
+let COMFYUI_URL = (process.env.COMFYUI_URL ?? "http://127.0.0.1:8188").replace(/\/+$/, "");
+const COMFYUI_API_KEY = process.env.COMFYUI_API_KEY;
 const CLIENT_ID = "pi-agent";
 const STATUS_KEY = "comfyui";
 
@@ -67,7 +71,7 @@ function errorText(e: unknown): string {
 function unreachable(e: unknown, details: unknown): ToolResult {
 	return fail(
 		`ERROR: cannot reach ComfyUI at ${COMFYUI_URL} — ${errorText(e)}. ` +
-			`Is the server running? Set COMFYUI_URL if it listens elsewhere.`,
+			`Is the server running? Use /comfy-init <url> to point at another server, or set the COMFYUI_URL env var.`,
 		details,
 	);
 }
@@ -77,6 +81,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function comfyFetch(path: string, init?: RequestInit, timeoutMs = 15000): Promise<Response> {
 	const res = await fetch(`${COMFYUI_URL}${path}`, {
 		...init,
+		headers: {
+			...(COMFYUI_API_KEY ? { Authorization: `Bearer ${COMFYUI_API_KEY}` } : {}),
+			...(init?.headers ?? {}),
+		},
 		signal: AbortSignal.timeout(timeoutMs),
 	});
 	return res;
@@ -86,18 +94,58 @@ async function comfyFetch(path: string, init?: RequestInit, timeoutMs = 15000): 
 async function getObjectInfo(force = false): Promise<ObjectInfo> {
 	if (!force && objectInfoCache) return objectInfoCache;
 	if (!force && objectInfoInFlight) return objectInfoInFlight;
-	objectInfoInFlight = (async () => {
+	// Forced refreshes bypass the in-flight slot so they can never clobber a
+	// concurrent non-forced fetch's bookkeeping.
+	const fetchPromise = (async () => {
 		const res = await comfyFetch("/object_info", undefined, 10000);
 		if (!res.ok) throw new Error(`GET /object_info failed: HTTP ${res.status} ${res.statusText}`);
 		const data = (await res.json()) as ObjectInfo;
 		objectInfoCache = data;
 		return data;
 	})();
+	if (!force) objectInfoInFlight = fetchPromise;
 	try {
-		return await objectInfoInFlight;
+		return await fetchPromise;
 	} finally {
-		objectInfoInFlight = null;
+		if (objectInfoInFlight === fetchPromise) objectInfoInFlight = null;
 	}
+}
+
+/** Best-effort interrupt of the prompt currently executing on the server. */
+async function interruptPrompt(): Promise<void> {
+	try {
+		await comfyFetch("/interrupt", { method: "POST" }, 5000);
+	} catch {
+		// best-effort only
+	}
+}
+
+/** Validate and normalize a user-supplied server URL. Throws on bad input. */
+function normalizeComfyUrl(raw: string): string {
+	const trimmed = raw.trim().replace(/\/+$/, "");
+	let u: URL;
+	try {
+		u = new URL(trimmed);
+	} catch {
+		throw new Error(`"${raw.trim()}" is not a valid URL (expected e.g. http://192.168.100.26:8188)`);
+	}
+	if (u.protocol !== "http:" && u.protocol !== "https:") {
+		throw new Error(`URL must use http or https, got "${u.protocol}//"`);
+	}
+	return trimmed;
+}
+
+/**
+ * Point the extension at a (possibly different) ComfyUI server: validates the
+ * URL, switches COMFYUI_URL, drops the node cache and re-warms it.
+ * Returns the node count. Throws on invalid URL or unreachable server.
+ */
+async function connectTo(rawUrl: string): Promise<number> {
+	const url = normalizeComfyUrl(rawUrl); // throws before we touch any state
+	COMFYUI_URL = url;
+	objectInfoCache = null;
+	const info = await getObjectInfo(true);
+	return Object.keys(info).length;
 }
 
 interface StatusContext {
@@ -116,16 +164,28 @@ function setStatus(ctx: StatusContext, text: string): void {
 // /object_info input-spec helpers
 // ---------------------------------------------------------------------------
 
-/** Input specs are [type, config?] tuples; the type is element 0. */
+/**
+ * Input specs are [type, config?] tuples; the type is element 0.
+ * Newer ComfyUI versions serialize COMBO widgets as [[...options], config?]
+ * (options inline as element 0) instead of ["COMBO", { options: [...] }].
+ */
 function inputType(spec: unknown): string {
-	return Array.isArray(spec) && typeof spec[0] === "string" ? spec[0] : String(spec);
+	if (Array.isArray(spec)) {
+		if (typeof spec[0] === "string") return spec[0];
+		if (Array.isArray(spec[0])) return "COMBO";
+	}
+	return String(spec);
 }
 
-/** Allowed values for a COMBO input, when the spec provides a list. */
+/** Allowed values for a COMBO input, in both the classic and the inline format. */
 function comboOptions(spec: unknown): unknown[] | null {
-	if (Array.isArray(spec) && spec[1] !== null && typeof spec[1] === "object") {
-		const options = (spec[1] as Record<string, unknown>).options;
-		if (Array.isArray(options)) return options;
+	if (Array.isArray(spec)) {
+		if (Array.isArray(spec[0])) return spec[0]; // inline format: [[...options], config?]
+		const cfg = spec[1];
+		if (cfg !== null && typeof cfg === "object") {
+			const options = (cfg as Record<string, unknown>).options;
+			if (Array.isArray(options)) return options; // classic format: ["COMBO", { options }]
+		}
 	}
 	return null;
 }
@@ -190,40 +250,58 @@ function validateGraph(graph: unknown, info: ObjectInfo): Validation {
 			if (!specEntry) {
 				warnings.push(`node ${id} (${classType}): input "${name}" is not known to this node's spec`);
 			}
+			const expected = specEntry ? inputType(specEntry) : null;
+			const isWidgetInput = expected !== null && WIDGET_TYPES.has(expected);
 
 			if (Array.isArray(value)) {
 				// Link in API format: [sourceNodeId, outputSlot].
-				const [srcId, slot] = value;
-				if (typeof srcId !== "string" || !(srcId in g)) {
-					errors.push(`node ${id} (${classType}): input "${name}" links to unknown node "${String(srcId)}"`);
+				if (isWidgetInput) {
+					errors.push(
+						`node ${id} (${classType}): input "${name}" is a widget input (${expected}) and cannot take a link — pass a scalar value`,
+					);
+					continue;
+				}
+				if (
+					value.length !== 2 ||
+					typeof value[0] !== "string" ||
+					typeof value[1] !== "number" ||
+					!Number.isInteger(value[1])
+				) {
+					errors.push(
+						`node ${id} (${classType}): input "${name}" link must be ["<sourceNodeId>", <outputSlot>] — got ${JSON.stringify(value)}`,
+					);
+					continue;
+				}
+				const [srcId, slot] = value as [string, number];
+				if (!(srcId in g)) {
+					errors.push(`node ${id} (${classType}): input "${name}" links to unknown node "${srcId}"`);
 					continue;
 				}
 				const srcNode = g[srcId] as Record<string, unknown> | undefined;
 				const srcClass = srcNode && typeof srcNode.class_type === "string" ? srcNode.class_type : undefined;
 				const srcSpec = srcClass ? info[srcClass] : undefined;
 				const srcOutputs = srcSpec?.output ?? [];
-				if (
-					typeof slot !== "number" ||
-					!Number.isInteger(slot) ||
-					slot < 0 ||
-					(srcSpec !== undefined && slot >= srcOutputs.length)
-				) {
+				if (srcSpec !== undefined && (slot < 0 || slot >= srcOutputs.length)) {
 					errors.push(
-						`node ${id} (${classType}): input "${name}" link slot ${String(slot)} is out of range ` +
+						`node ${id} (${classType}): input "${name}" link slot ${slot} is out of range ` +
 							`(source node "${srcId}"${srcClass ? ` (${srcClass})` : ""} has ${srcOutputs.length} output(s))`,
 					);
 					continue;
 				}
-				if (specEntry) {
-					const expected = inputType(specEntry);
-					if (!WIDGET_TYPES.has(expected) && !srcOutputs.includes(expected)) {
-						warnings.push(
-							`node ${id} (${classType}): input "${name}" expects connection type ${expected} but source node ` +
-								`"${srcId}" outputs [${srcOutputs.join(", ") || "none"}]`,
-						);
-					}
+				if (specEntry && expected !== "*" && !srcOutputs.includes(expected)) {
+					warnings.push(
+						`node ${id} (${classType}): input "${name}" expects connection type ${expected} but source node ` +
+							`"${srcId}" outputs [${srcOutputs.join(", ") || "none"}]`,
+					);
 				}
 			} else if (specEntry) {
+				if (!isWidgetInput) {
+					errors.push(
+						`node ${id} (${classType}): input "${name}" expects a connection of type ${expected} — got scalar ` +
+							`${JSON.stringify(value)} (use ["<sourceNodeId>", <outputSlot>])`,
+					);
+					continue;
+				}
 				// Widget value: enforce the COMBO list when the spec provides one.
 				const options = comboOptions(specEntry);
 				if (options && !options.some((o) => o === value)) {
@@ -266,13 +344,33 @@ function formatValidation(v: Validation): string {
 // Image output URLs
 // ---------------------------------------------------------------------------
 
-function viewUrl(img: { filename: string; subfolder?: string; type?: string }): string {
+interface OutputFile {
+	filename: string;
+	subfolder?: string;
+	type?: string;
+}
+
+function viewUrl(img: OutputFile): string {
 	const q = new URLSearchParams({
 		filename: img.filename,
 		subfolder: img.subfolder ?? "",
 		type: img.type ?? "output",
 	});
 	return `${COMFYUI_URL}/view?${q.toString()}`;
+}
+
+/** History output keys that carry downloadable files (SaveImage, SaveAnimatedWEBP, VHS_VideoCombine, SaveAudio). */
+const OUTPUT_FILE_KEYS = ["images", "gifs", "videos", "audio"] as const;
+
+/** Collect /view URLs from a history `outputs` object. */
+function outputUrls(outputs: Record<string, Partial<Record<(typeof OUTPUT_FILE_KEYS)[number], OutputFile[]>>>): string[] {
+	const urls: string[] = [];
+	for (const out of Object.values(outputs)) {
+		for (const key of OUTPUT_FILE_KEYS) {
+			for (const f of out[key] ?? []) urls.push(viewUrl(f));
+		}
+	}
+	return urls;
 }
 
 /** Pull execution_error / execution_interrupted messages out of a history status. */
@@ -300,7 +398,8 @@ const WORKFLOW =
 	"(2) comfy_node_details on the nodes you picked to see their inputs/outputs, " +
 	'(3) write the graph in API format — { "<nodeId>": { class_type: "...", inputs: { widget: value, linkInput: ["<sourceNodeId>", outputSlot] } } } ' +
 	"— NOT the frontend workflow JSON, links are [sourceNodeId, outputSlot] pairs, " +
-	"(4) comfy_validate_graph and fix every ERROR line, (5) comfy_run_graph.";
+	"(4) comfy_validate_graph and fix every ERROR line, (5) comfy_run_graph, " +
+	"(6) on TIMEOUT or ABORTED use comfy_prompt_status with the returned prompt_id to check on it later.";
 
 // ---------------------------------------------------------------------------
 // Extension factory
@@ -398,7 +497,9 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 				const render = (entry: unknown): string => {
 					const t = inputType(entry);
 					const options = comboOptions(entry);
-					if (t === "COMBO" && options) {
+					if (t === "COMBO") {
+						if (!options) return "COMBO";
+						if (options.length === 0) return "COMBO [0 values]";
 						const first = options.slice(0, 15).map(String).join(", ");
 						return `COMBO [${options.length} values: ${first}${options.length > 15 ? ", ..." : ""}]`;
 					}
@@ -505,16 +606,23 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 				return unreachable(e, { queued: false });
 			}
 
-			// Poll /history every 1.5s until done, error, or timeout.
+			// Poll /history until done, error, abort, or timeout. The deadline and
+			// abort signal are checked after every sleep so neither can be missed
+			// for a full poll interval.
 			const deadline = Date.now() + timeoutSeconds * 1000;
-			while (Date.now() < deadline) {
-				await sleep(1500);
+			let firstPoll = true;
+			while (true) {
+				await sleep(firstPoll ? 500 : 1500);
+				firstPoll = false;
 				if (signal?.aborted) {
-					return ok(`ABORTED while waiting. prompt_id: ${promptId} — it may still be running; check ${COMFYUI_URL}/history/${promptId}`, {
-						prompt_id: promptId,
-						outputs: [],
-					});
+					await interruptPrompt();
+					return ok(
+						`ABORTED — sent /interrupt to the server. prompt_id: ${promptId} ` +
+							`(check ${COMFYUI_URL}/history/${encodeURIComponent(promptId)})`,
+						{ prompt_id: promptId, outputs: [], aborted: true },
+					);
 				}
+				if (Date.now() >= deadline) break;
 				let entry: Record<string, unknown> | undefined;
 				try {
 					const res = await comfyFetch(`/history/${encodeURIComponent(promptId)}`, undefined, 15000);
@@ -528,12 +636,8 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 
 				const status = (entry.status ?? {}) as { status_str?: string; completed?: boolean; messages?: unknown };
 				if (status.status_str === "success" || status.completed === true) {
-					const urls: string[] = [];
-					const outputs = (entry.outputs ?? {}) as Record<string, { images?: { filename: string; subfolder?: string; type?: string }[] }>;
-					for (const out of Object.values(outputs)) {
-						for (const img of out.images ?? []) urls.push(viewUrl(img));
-					}
-					const text = urls.length > 0 ? urls.join("\n") : `SUCCESS (prompt_id ${promptId}) but no image outputs were found in the history.`;
+					const urls = outputUrls((entry.outputs ?? {}) as Parameters<typeof outputUrls>[0]);
+					const text = urls.length > 0 ? urls.join("\n") : `SUCCESS (prompt_id ${promptId}) but no file outputs were found in the history.`;
 					return ok(text, { prompt_id: promptId, outputs: urls });
 				}
 				if (status.status_str === "error") {
@@ -545,33 +649,133 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 
 			return ok(
 				`TIMEOUT after ${timeoutSeconds}s — the prompt may still be running. prompt_id: ${promptId} ` +
-					`(check ${COMFYUI_URL}/history/${encodeURIComponent(promptId)})`,
+					`(use comfy_prompt_status with this prompt_id to check on it later)`,
 				{ prompt_id: promptId, outputs: [], timed_out: true },
 			);
 		},
 	});
 
-	// -- Tool 5: list models ----------------------------------------------------
-	const MODEL_LOADERS: Record<string, { node: string; widget: string }> = {
+	// -- Tool 5: prompt status ----------------------------------------------------
+	pi.registerTool({
+		name: "comfy_prompt_status",
+		label: "ComfyUI Prompt Status",
+		description:
+			"Check a previously queued prompt by prompt_id: queries GET /history/<prompt_id> (and GET /queue when it is " +
+			"not finished yet) and returns QUEUED / RUNNING / SUCCESS / ERROR plus any execution_error messages and one " +
+			"/view? URL per output file. Use this after comfy_run_graph returned TIMEOUT or ABORTED. " +
+			WORKFLOW,
+		parameters: Type.Object({
+			prompt_id: Type.String({ description: "The prompt_id returned by comfy_run_graph" }),
+		}),
+		async execute(_toolCallId, params) {
+			const promptId = params.prompt_id;
+			let entry: Record<string, unknown> | undefined;
+			try {
+				const res = await comfyFetch(`/history/${encodeURIComponent(promptId)}`, undefined, 15000);
+				if (res.ok) {
+					const hist = (await res.json()) as Record<string, Record<string, unknown>>;
+					entry = hist?.[promptId];
+				}
+			} catch (e) {
+				return unreachable(e, { prompt_id: promptId });
+			}
+			if (!entry) {
+				// Not in history yet — see whether it is queued or currently running.
+				try {
+					const res = await comfyFetch("/queue", undefined, 15000);
+					if (res.ok) {
+						const q = (await res.json()) as { queue_running?: unknown[]; queue_pending?: unknown[] };
+						const inQueue = (list: unknown[]) => list.some((p) => Array.isArray(p) && p[1] === promptId);
+						if (inQueue(q.queue_running ?? [])) {
+							return ok(`RUNNING (prompt_id ${promptId})`, { prompt_id: promptId, status: "running", outputs: [] });
+						}
+						if (inQueue(q.queue_pending ?? [])) {
+							return ok(`QUEUED (prompt_id ${promptId})`, { prompt_id: promptId, status: "queued", outputs: [] });
+						}
+					}
+				} catch {
+					// fall through to UNKNOWN
+				}
+				return ok(`UNKNOWN (prompt_id ${promptId}) — not in history and not in the queue (the history may have been cleared)`, {
+					prompt_id: promptId,
+					status: "unknown",
+					outputs: [],
+				});
+			}
+			const status = (entry.status ?? {}) as { status_str?: string; completed?: boolean; messages?: unknown };
+			if (status.status_str === "success" || status.completed === true) {
+				const urls = outputUrls((entry.outputs ?? {}) as Parameters<typeof outputUrls>[0]);
+				const text = urls.length > 0 ? urls.join("\n") : `SUCCESS (prompt_id ${promptId}) but no file outputs were found in the history.`;
+				return ok(text, { prompt_id: promptId, status: "success", outputs: urls });
+			}
+			if (status.status_str === "error") {
+				const msgs = executionMessages(status.messages);
+				const body = msgs.length > 0 ? msgs.join("\n") : "execution failed";
+				return fail(`EXECUTION ERROR (prompt_id ${promptId}):\n${body}`, { prompt_id: promptId, status: "error", outputs: [], error: true });
+			}
+			return ok(`RUNNING (prompt_id ${promptId})`, { prompt_id: promptId, status: "running", outputs: [] });
+		},
+	});
+
+	// -- Tool 6: list models ----------------------------------------------------
+	// Model types map to ComfyUI's /models/{folder} endpoint. Servers too old for
+	// that API fall back to the COMBO widget values of the classic loader nodes.
+	const MODEL_TYPES = ["checkpoint", "lora", "vae", "upscale_model", "clip", "unet", "embeddings"] as const;
+	type ModelType = (typeof MODEL_TYPES)[number];
+	// Candidate /models folders per type, tried in order — folder names moved
+	// between ComfyUI versions (e.g. unet -> diffusion_models, clip -> text_encoders).
+	const MODEL_FOLDERS: Record<ModelType, string[]> = {
+		checkpoint: ["checkpoints"],
+		lora: ["loras"],
+		vae: ["vae"],
+		upscale_model: ["upscale_models"],
+		clip: ["clip", "text_encoders"],
+		unet: ["unet", "diffusion_models"],
+		embeddings: ["embeddings"],
+	};
+	const MODEL_LOADER_FALLBACK: Partial<Record<ModelType, { node: string; widget: string }>> = {
 		checkpoint: { node: "CheckpointLoaderSimple", widget: "ckpt_name" },
 		lora: { node: "LoraLoader", widget: "lora_name" },
 		vae: { node: "VAELoader", widget: "vae_name" },
 		upscale_model: { node: "UpscaleModelLoader", widget: "model_name" },
 		clip: { node: "CLIPLoader", widget: "clip_name" },
+		unet: { node: "UNETLoader", widget: "unet_name" },
 	};
-	const MODEL_TYPES = Object.keys(MODEL_LOADERS);
+
+	/** GET /models/{folder} — returns string[] (older servers) or {name|path}[] (newer). */
+	async function listModelFolder(folder: string): Promise<string[]> {
+		const res = await comfyFetch(`/models/${encodeURIComponent(folder)}`, undefined, 10000);
+		if (!res.ok) throw new Error(`GET /models/${folder}: HTTP ${res.status}`);
+		const data = (await res.json()) as unknown;
+		if (!Array.isArray(data)) return [];
+		return data.map((x) =>
+			typeof x === "string" ? x : String((x as Record<string, unknown>).name ?? (x as Record<string, unknown>).path ?? x),
+		);
+	}
+
+	/** Try each candidate folder for a model type; throws if none responds. */
+	async function listModelFiles(folders: string[]): Promise<string[]> {
+		let lastErr: unknown = new Error("no candidate folders");
+		for (const folder of folders) {
+			try {
+				return await listModelFolder(folder);
+			} catch (e) {
+				lastErr = e;
+			}
+		}
+		throw lastErr;
+	}
 
 	pi.registerTool({
 		name: "comfy_list_models",
 		label: "ComfyUI List Models",
 		description:
-			"List model files available to ComfyUI, read from the COMBO widget values of the loader nodes in " +
-			"/object_info (CheckpointLoaderSimple, LoraLoader, VAELoader, UpscaleModelLoader, CLIPLoader). " +
-			"Returns one filename per line, grouped by type. " +
+			"List model files available to ComfyUI via GET /models/{folder} (falls back to the loader-node COMBO values " +
+			"on old servers without the /models API). Returns one filename per line, grouped by type. " +
 			WORKFLOW,
 		parameters: Type.Object({
 			type: Type.Optional(
-				Type.Union(MODEL_TYPES.map((t) => Type.Literal(t as "checkpoint")), {
+				Type.Union(MODEL_TYPES.map((t) => Type.Literal(t)) as [Type.TLiteral<ModelType>, ...Type.TLiteral<ModelType>[]], {
 					description: "Model type to list; omit to list all types",
 				}),
 			),
@@ -583,20 +787,85 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 			} catch (e) {
 				return unreachable(e, { types: [] });
 			}
-			const types = params.type ? [params.type] : MODEL_TYPES;
+			const types: ModelType[] = params.type ? [params.type] : [...MODEL_TYPES];
 			const blocks: string[] = [];
 			for (const t of types) {
-				const loader = MODEL_LOADERS[t];
-				const spec = info[loader.node];
-				const entry = spec?.input?.required?.[loader.widget] ?? spec?.input?.optional?.[loader.widget];
-				const options = entry ? comboOptions(entry) : null;
 				const lines: string[] = [`${t}:`];
-				if (!spec) lines.push(`  (loader node ${loader.node} not installed)`);
-				else if (!options || options.length === 0) lines.push("  (no values reported)");
-				else lines.push(...options.map((o) => `  ${String(o)}`));
+				let names: string[] | null = null;
+				try {
+					names = await listModelFiles(MODEL_FOLDERS[t]);
+				} catch {
+					names = null; // no /models endpoint — fall back to the loader COMBO below
+				}
+				if (names !== null) {
+					if (names.length === 0) lines.push("  (none)");
+					else lines.push(...names.map((n) => `  ${n}`));
+				} else {
+					const loader = MODEL_LOADER_FALLBACK[t];
+					if (!loader) {
+						lines.push("  (no /models endpoint on this server and no known loader node for this type)");
+					} else {
+						const spec = info[loader.node];
+						const entry = spec?.input?.required?.[loader.widget] ?? spec?.input?.optional?.[loader.widget];
+						const options = entry ? comboOptions(entry) : null;
+						if (!spec) lines.push(`  (loader node ${loader.node} not installed)`);
+						else if (!options || options.length === 0) lines.push("  (no values reported)");
+						else lines.push(...options.map((o) => `  ${String(o)}`));
+					}
+				}
 				blocks.push(lines.join("\n"));
 			}
 			return ok(blocks.join("\n"), { types });
+		},
+	});
+
+	// -- Command: /comfy-init <url> ----------------------------------------------
+	pi.registerCommand("comfy-init", {
+		description:
+			"Initialize/retarget the ComfyUI connection: /comfy-init http://192.168.100.26:8188 — validates the URL, " +
+			"clears the node cache, re-fetches /object_info and updates the status line. Without arguments, shows the " +
+			"current server URL. For a permanent setting across Pi sessions, use the COMFYUI_URL env var instead.",
+		handler: async (args, ctx) => {
+			const raw = args.trim();
+			if (!raw) {
+				ctx.ui.notify(
+					`ComfyUI: currently ${COMFYUI_URL} — usage: /comfy-init <url> (e.g. /comfy-init http://192.168.100.26:8188)`,
+					"info",
+				);
+				return;
+			}
+			let n: number;
+			try {
+				n = await connectTo(raw);
+			} catch (e) {
+				setStatus(ctx, "ComfyUI: unreachable");
+				ctx.ui.notify(`ComfyUI init failed for ${raw.trim()}: ${errorText(e)}`, "error");
+				return;
+			}
+			setStatus(ctx, `ComfyUI: ${n} nodes`);
+			ctx.ui.notify(`ComfyUI: connected to ${COMFYUI_URL}, ${n} nodes`, "success");
+		},
+	});
+
+	// -- Command: /comfy <prompt> --------------------------------------------------
+	// Entry point for natural-language ComfyUI requests: injects the prompt as a
+	// user message so the session model (with the comfyui skill routed in) plans
+	// the graph via the comfy_* tools and only then touches the ComfyUI server.
+	pi.registerCommand("comfy", {
+		description:
+			"Natural-language ComfyUI request: /comfy generate a 1024px watercolor cat — the agent (comfyui skill) " +
+			"picks the model/pipeline/parameters, builds and validates the graph, runs it on ComfyUI and returns image URLs",
+		handler: async (args, ctx) => {
+			const prompt = args.trim();
+			if (!prompt) {
+				ctx.ui.notify("Usage: /comfy <what to generate> — e.g. /comfy a watercolor cat on a windowsill, 1024px", "warning");
+				return;
+			}
+			await (ctx as unknown as { sendUserMessage: (text: string) => Promise<void> }).sendUserMessage(
+				`[comfyui skill] Handle this ComfyUI request end-to-end — pick the model, pipeline, and parameters yourself; ` +
+					`discover node signatures with comfy_list_nodes / comfy_node_details; validate with comfy_validate_graph; ` +
+					`run with comfy_run_graph; return the /view URLs. Request: ${prompt}`,
+			);
 		},
 	});
 
