@@ -101,6 +101,8 @@ const state = {
 	lastAuthHeader: undefined as string | undefined,
 	lastPromptBody: undefined as any,
 	requestedUrls: [] as string[],
+	uploads: [] as { filename: string; name: string; overwrite: boolean }[],
+	uploadedNames: new Set<string>(),
 };
 
 function resetState() {
@@ -113,6 +115,8 @@ function resetState() {
 	state.lastAuthHeader = undefined;
 	state.lastPromptBody = undefined;
 	state.requestedUrls = [];
+	state.uploads = [];
+	state.uploadedNames = new Set();
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +142,32 @@ function resetState() {
 	if (u.endsWith("/interrupt")) {
 		state.interrupted++;
 		return json({});
+	}
+	if (u.endsWith("/upload/image")) {
+		// record the upload; emulate ComfyUI's name suffixing when overwrite=false
+		const body = init?.body as FormData;
+		const orig = (body?.get?.("image") as File | null)?.name ?? "upload.png";
+		const overwrite = body?.get?.("overwrite") === "true";
+		let name = orig;
+		if (!overwrite) {
+			let i = 1;
+			const dot = orig.lastIndexOf(".");
+			const stem = dot > 0 ? orig.slice(0, dot) : orig;
+			const ext = dot > 0 ? orig.slice(dot) : "";
+			while (state.uploadedNames.has(name)) name = `${stem} (${i++})${ext}`;
+		}
+		state.uploadedNames.add(name);
+		state.uploads.push({ filename: orig, name, overwrite });
+		return json({ name, subfolder: "", type: "input" });
+	}
+	if (u.includes("img.test/")) {
+		// remote image fetch for comfy_upload_image
+		return {
+			ok: true, status: 200, statusText: "OK",
+			arrayBuffer: async () => new TextEncoder().encode("remote-image-bytes").buffer,
+			headers: new Headers({ "content-disposition": 'attachment; filename="remote.png"' }),
+			json: async () => ({}), text: async () => "",
+		} as unknown as Response;
 	}
 	if (u.endsWith("/prompt") && init?.method === "POST") {
 		state.lastPromptBody = JSON.parse(init.body);
@@ -525,7 +555,7 @@ test("/comfy-init without args shows current URL and usage", async () => {
 test("/comfy-init with a valid URL retargets the extension and re-warms the cache", async () => {
 	resetState();
 	await commands["comfy-init"].handler("http://other-server:9999/", ctx);
-	assert.equal(notifications.at(-1)!.level, "success");
+	assert.equal(notifications.at(-1)!.level, "info");
 	assert.match(notifications.at(-1)!.message, /connected to http:\/\/other-server:9999, \d+ nodes/);
 	assert.match(statuses["comfyui"], /^ComfyUI: \d+ nodes$/);
 	// tools now hit the new host
@@ -540,7 +570,7 @@ test("/comfy-init with a valid URL retargets the extension and re-warms the cach
 test("/comfy-init accepts a leading 'url' keyword", async () => {
 	resetState();
 	await commands["comfy-init"].handler("url http://keyword-server:7777/", ctx);
-	assert.equal(notifications.at(-1)!.level, "success");
+	assert.equal(notifications.at(-1)!.level, "info");
 	assert.match(notifications.at(-1)!.message, /connected to http:\/\/keyword-server:7777/);
 	state.requestedUrls = [];
 	await call("comfy_list_nodes", { filter: "sampler" });
@@ -580,6 +610,52 @@ test("/comfy without args shows usage", async () => {
 	await commands["comfy"].handler("   ", ctx);
 	assert.equal(sentMessages.length, 0);
 	assert.match(notifications.at(-1)!.message, /Usage: \/comfy/);
+});
+
+test("comfy_upload_image uploads a local file and returns the stored name for LoadImage", async () => {
+	resetState();
+	const { writeFileSync, mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "comfy-up-"));
+	const file = join(dir, "cat.png");
+	writeFileSync(file, Buffer.from("fake-png-bytes"));
+	const r = await call("comfy_upload_image", { paths: [file] });
+	assert.equal(r.isError, undefined);
+	assert.match(r.content[0].text, /OK: .* -> uploaded as "cat\.png"/);
+	assert.match(r.content[0].text, /use "cat\.png" in the LoadImage 'image' widget/);
+	assert.deepEqual(r.details.uploaded, [{ source: file, name: "cat.png" }]);
+	// second upload of same name without overwrite -> suffixed name
+	const r2 = await call("comfy_upload_image", { paths: [file] });
+	assert.match(r2.content[0].text, /uploaded as "cat \(1\)\.png"/);
+	// with overwrite -> same name again
+	const r3 = await call("comfy_upload_image", { paths: [file], overwrite: true });
+	assert.match(r3.content[0].text, /uploaded as "cat\.png"/);
+	// remote URL upload
+	const r4 = await call("comfy_upload_image", { paths: ["http://img.test/pic.png"] });
+	assert.match(r4.content[0].text, /uploaded as "pic\.png"/);
+	// missing file -> per-item ERROR, isError only if nothing uploaded
+	const r5 = await call("comfy_upload_image", { paths: ["/nonexistent/x.png"] });
+	assert.equal(r5.isError, true);
+	assert.match(r5.content[0].text, /ERROR: \/nonexistent\/x\.png/);
+});
+
+test("before_agent_start persists attached images and injects their paths", async () => {
+	resetState();
+	const { existsSync } = await import("node:fs");
+	const b64 = Buffer.from("fake-image").toString("base64");
+	const ret = await events["before_agent_start"]({
+		messageType: "user",
+		images: [{ data: b64, mimeType: "image/png" }],
+	});
+	assert.ok(ret?.message?.content?.includes("image(s) attached"));
+	const m = /saved to local files:\n- (.+)/.exec(ret.message.content);
+	assert.ok(m, "content lists saved path");
+	assert.ok(existsSync(m![1]), "file exists on disk");
+	assert.match(m![1], /\.png$/);
+	// non-user message -> no injection
+	const ret2 = await events["before_agent_start"]({ messageType: "assistant", images: [{ data: b64 }] });
+	assert.equal(ret2, undefined);
 });
 
 test("/comfy-init against an unreachable server reports error and sets unreachable", async () => {

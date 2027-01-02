@@ -15,6 +15,7 @@ This skill pairs with the **pi-comfyui extension**. Its tools are always availab
 | `comfy_validate_graph` | Pure validation of an API-format graph (never queues) |
 | `comfy_run_graph` | Validate + queue + poll; returns `/view` URLs |
 | `comfy_prompt_status` | Re-check a `prompt_id` after TIMEOUT/ABORTED |
+| `comfy_upload_image` | Upload local files or image URLs to the server's `input/` dir; returns the stored filename to use in `LoadImage`'s `image` widget |
 
 Commands: `/comfy-init <url>` (point at the server), `/comfy-refresh` (re-fetch nodes after installing custom nodes).
 
@@ -24,7 +25,7 @@ If these tools are missing, tell the user to install the extension (`comfyui.ts`
 
 1. **Connect.** If the status line reads `ComfyUI: unreachable` or a tool errors with "cannot reach ComfyUI": run `/comfy-init <url>` (default `http://127.0.0.1:8188`; use the host the user mentioned, e.g. `/comfy-init http://192.168.100.26:8188`). Ask for a URL only if none is known.
 
-2. **Interpret the request.** Decide from the user's words: output kind (new image / edit or variation of an existing image / upscale / animation / batch), subject and style, aspect/size, count. Map it to a recipe in [references/pipelines.md](references/pipelines.md). Do **not** ask the user which nodes to use — pick the best pipeline yourself. If an input image is required, use `LoadImage` (its `image` COMBO lists files in ComfyUI's `input/` dir; if the user's file isn't there, tell them where to put it and re-run).
+2. **Interpret the request.** Decide from the user's words: output kind (new image / edit or variation of an existing image / upscale / animation / batch), subject and style, aspect/size, count. Map it to a recipe in [references/pipelines.md](references/pipelines.md). Do **not** ask the user which nodes to use — pick the best pipeline yourself. If the user **attached/pasted an image**, the extension has already saved it locally and injected the path into the conversation — upload it with `comfy_upload_image` and use the returned filename in `LoadImage` (img2img, ControlNet, inpaint, upscale recipes). Otherwise, if an input file is needed, tell the user to drop it in ComfyUI's `input/` dir and `/comfy-refresh` isn't needed for files — just re-run.
 
 3. **Pick the model yourself.** Call `comfy_list_models` (all types). Prefer a `checkpoint` if any exist (`CheckpointLoaderSimple`). Otherwise use `unet` + `clip` + `vae` (`UNETLoader` + `CLIPLoader`/`DualCLIPLoader` + `VAELoader` — Flux/Qwen/Z-Image style; see pipelines.md). Say in one line what you chose and why.
 

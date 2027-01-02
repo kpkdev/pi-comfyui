@@ -12,6 +12,10 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { readFile, mkdir, writeFile, stat, readdir, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 
 // ---------------------------------------------------------------------------
 // Configuration and module state
@@ -288,7 +292,7 @@ function validateGraph(graph: unknown, info: ObjectInfo): Validation {
 					);
 					continue;
 				}
-				if (specEntry && expected !== "*" && !srcOutputs.includes(expected)) {
+				if (specEntry && expected !== null && expected !== "*" && !srcOutputs.includes(expected)) {
 					warnings.push(
 						`node ${id} (${classType}): input "${name}" expects connection type ${expected} but source node ` +
 							`"${srcId}" outputs [${srcOutputs.join(", ") || "none"}]`,
@@ -402,10 +406,95 @@ const WORKFLOW =
 	"(6) on TIMEOUT or ABORTED use comfy_prompt_status with the returned prompt_id to check on it later.";
 
 // ---------------------------------------------------------------------------
+// Chat-attached images -> local files (so comfy_upload_image can use them)
+// ---------------------------------------------------------------------------
+
+const ATTACHMENT_DIR = join(tmpdir(), "pi-comfyui-images");
+const ATTACHMENT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // prune older than 7 days
+
+const MIME_EXT: Record<string, string> = {
+	"image/png": ".png",
+	"image/jpeg": ".jpg",
+	"image/jpg": ".jpg",
+	"image/webp": ".webp",
+	"image/gif": ".gif",
+	"image/bmp": ".bmp",
+};
+
+/**
+ * Persist base64 chat attachments to a temp dir under content-hash filenames,
+ * so the same image re-attached reuses the same file. Best-effort: prunes
+ * files older than ATTACHMENT_MAX_AGE_MS. Returns the saved file paths.
+ */
+async function saveAttachedImages(images: { data: string; mimeType?: string }[]): Promise<string[]> {
+	await mkdir(ATTACHMENT_DIR, { recursive: true });
+	// Best-effort prune of stale attachments (never blocks or throws).
+	void readdir(ATTACHMENT_DIR)
+		.then(async (names) => {
+			await Promise.all(
+				names.map(async (name) => {
+					try {
+						const s = await stat(join(ATTACHMENT_DIR, name));
+						if (Date.now() - s.mtimeMs > ATTACHMENT_MAX_AGE_MS) await unlink(join(ATTACHMENT_DIR, name));
+					} catch {
+						// ignore individual prune failures
+					}
+				}),
+			);
+		})
+		.catch(() => {});
+	const paths: string[] = [];
+	for (const img of images) {
+		if (!img || typeof img.data !== "string" || img.data.length === 0) continue;
+		const mime = (img.mimeType ?? "").toLowerCase();
+		const ext = MIME_EXT[mime] ?? `.${(mime.split("/")[1] ?? "img").replace(/[^a-z0-9]/gi, "") || "img"}`;
+		const hash = createHash("sha256").update(img.data).digest("hex").slice(0, 16);
+		const file = join(ATTACHMENT_DIR, `${hash}${ext}`);
+		try {
+			await stat(file); // same content already saved — reuse
+		} catch {
+			await writeFile(file, Buffer.from(img.data, "base64"));
+		}
+		paths.push(file);
+	}
+	return paths;
+}
+
+// ---------------------------------------------------------------------------
 // Extension factory
 // ---------------------------------------------------------------------------
 
 export default function comfyuiExtension(pi: ExtensionAPI): void {
+	// -- Lifecycle: persist chat-attached images so comfy_upload_image can use them
+	// Pi delivers images pasted/attached to a chat message as base64 ImageContent
+	// on before_agent_start; the model can see them but cannot pass them to a
+	// tool as file paths. We write them to disk and inject a message with the
+	// paths so the agent can hand them to comfy_upload_image.
+	pi.on("before_agent_start", async (event) => {
+		if (event.messageType !== "user") return;
+		const images = event.images;
+		if (!images || images.length === 0) return;
+		let paths: string[];
+		try {
+			paths = await saveAttachedImages(images);
+		} catch {
+			return; // never break a run over attachment persistence
+		}
+		if (paths.length === 0) return;
+		return {
+			message: {
+				customType: "comfyui-attachments",
+				content:
+					`[comfyui] ${paths.length} image(s) attached to the user's message were saved to local files:\n` +
+					paths.map((p) => `- ${p}`).join("\n") +
+					"\nIf the request needs any of them as a ComfyUI input (img2img source, reference/IPAdapter image, " +
+					"inpaint mask, upscale source), upload it with comfy_upload_image and use the returned filename in " +
+					"the LoadImage node's image widget.",
+				display: true,
+			},
+		};
+	});
+
 	// -- Lifecycle: warm the cache on session start, never throw -------------
 	pi.on("session_start", async (_event, ctx) => {
 		try {
@@ -819,6 +908,103 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	// -- Tool 7: upload reference images -----------------------------------------
+	// Uploads local files (or http(s) URLs) into ComfyUI's input dir via POST
+	// /upload/image so LoadImage (and other image-input nodes) can reference them.
+
+	/** Fetch a remote image's bytes; returns the buffer and a suggested filename. */
+	async function fetchRemoteImage(url: string): Promise<{ data: Uint8Array; filename: string }> {
+		const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+		if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status} ${res.statusText}`);
+		const data = new Uint8Array(await res.arrayBuffer());
+		let filename = "";
+		try {
+			filename = basename(new URL(url).pathname);
+		} catch {
+			// fall through to content-disposition / default
+		}
+		if (!filename || filename === "/" || filename === ".") {
+			const cd = res.headers.get("content-disposition") ?? "";
+			const m = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(cd);
+			filename = m ? decodeURIComponent(m[1].replace(/".*$/, "")) : "upload.png";
+		}
+		return { data, filename };
+	}
+
+	/** POST one image to /upload/image; returns the name ComfyUI stored it under. */
+	async function uploadImageBytes(data: Uint8Array, filename: string, overwrite: boolean): Promise<{ name: string; subfolder: string; type: string }> {
+		const form = new FormData();
+		form.append("image", new Blob([data]), filename);
+		form.append("type", "input");
+		form.append("overwrite", overwrite ? "true" : "false");
+		// No Content-Type header: fetch sets the multipart boundary itself.
+		const res = await comfyFetch("/upload/image", { method: "POST", body: form }, 120000);
+		if (!res.ok) {
+			const body = await res.text().catch(() => "");
+			throw new Error(`POST /upload/image failed: HTTP ${res.status} ${body.slice(0, 300)}`);
+		}
+		const json = (await res.json()) as { name?: string; subfolder?: string; type?: string };
+		if (!json.name) throw new Error(`POST /upload/image returned no name: ${JSON.stringify(json).slice(0, 300)}`);
+		return { name: json.name, subfolder: json.subfolder ?? "", type: json.type ?? "input" };
+	}
+
+	pi.registerTool({
+		name: "comfy_upload_image",
+		label: "ComfyUI Upload Image",
+		description:
+			"Upload one or more reference images to the ComfyUI server (POST /upload/image) so image-input nodes " +
+			"(LoadImage, LoadImageMask, LoadImageOutput, IPAdapter, ControlNet, inpainting masks, ...) can use them. " +
+			"Accepts local file paths (png/jpg/webp/bmp — anything ComfyUI accepts) and http(s) image URLs. " +
+			"Returns the stored filename per input: use that exact string in the LoadImage 'image' widget. " +
+			"With overwrite=true an existing file of the same name is replaced; otherwise ComfyUI saves it under a " +
+			"suffixed name (e.g. 'cat (1).png') and that suffixed name is what you must reference. " +
+			WORKFLOW,
+		parameters: Type.Object({
+			paths: Type.Array(Type.String(), {
+				minItems: 1,
+				maxItems: 10,
+				description: "Local file paths or http(s) image URLs to upload",
+			}),
+			overwrite: Type.Optional(Type.Boolean({ description: "Replace a same-named file on the server (default false)" })),
+		}),
+		async execute(_toolCallId, params) {
+			// Connectivity check up front so failures are reported once, clearly.
+			try {
+				await getObjectInfo();
+			} catch (e) {
+				return unreachable(e, { uploaded: [] });
+			}
+			const overwrite = params.overwrite ?? false;
+			const lines: string[] = [];
+			const uploaded: { source: string; name: string }[] = [];
+			const failures: { source: string; error: string }[] = [];
+			for (const p of params.paths) {
+				const source = p.trim();
+				try {
+					let data: Uint8Array;
+					let filename: string;
+					if (/^https?:\/\//i.test(source)) {
+						({ data, filename } = await fetchRemoteImage(source));
+					} else {
+						data = await readFile(source);
+						filename = basename(source);
+					}
+					if (data.length === 0) throw new Error("file is empty");
+					const stored = await uploadImageBytes(data, filename, overwrite);
+					uploaded.push({ source, name: stored.name });
+					lines.push(`OK: ${source} -> uploaded as "${stored.name}" (subfolder: "${stored.subfolder || "-"}") — use "${stored.name}" in the LoadImage 'image' widget`);
+				} catch (e) {
+					failures.push({ source, error: errorText(e) });
+					lines.push(`ERROR: ${source} — ${errorText(e)}`);
+				}
+			}
+			if (failures.length > 0 && uploaded.length === 0) {
+				return fail(lines.join("\n"), { uploaded, failures });
+			}
+			return ok(lines.join("\n"), { uploaded, failures });
+		},
+	});
+
 	// -- Command: /comfy-init <url> ----------------------------------------------
 	pi.registerCommand("comfy-init", {
 		description:
@@ -844,7 +1030,7 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			setStatus(ctx, `ComfyUI: ${n} nodes`);
-			ctx.ui.notify(`ComfyUI: connected to ${COMFYUI_URL}, ${n} nodes`, "success");
+			ctx.ui.notify(`ComfyUI: connected to ${COMFYUI_URL}, ${n} nodes`, "info");
 		},
 	});
 

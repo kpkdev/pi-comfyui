@@ -12,7 +12,8 @@ pi:   "Done: http://127.0.0.1:8188/view?filename=ComfyUI_00001_.png&subfolder=&t
 
 ## Features
 
-- **6 LLM tools**: `comfy_list_nodes`, `comfy_node_details`, `comfy_validate_graph`, `comfy_run_graph`, `comfy_prompt_status`, `comfy_list_models`
+- **7 LLM tools**: `comfy_list_nodes`, `comfy_node_details`, `comfy_validate_graph`, `comfy_run_graph`, `comfy_prompt_status`, `comfy_list_models`, `comfy_upload_image`
+- **Chat image attachments**: images pasted into the chat are saved to local files automatically and their paths are injected into the conversation, ready to upload with `comfy_upload_image` for img2img/ControlNet/inpaint/upscale sources
 - **3 slash commands**: `/comfy <prompt>` — natural-language request entry point (the agent plans and runs it); `/comfy-init <url>` — point the extension at your ComfyUI server without restarting Pi; `/comfy-refresh` — re-fetch the node list (picks up newly installed custom nodes)
 - **Bundled `comfyui` skill** (`skills/comfyui/`) — teaches the model to turn plain-language requests ("make a picture of a cat") into the right workflow: it picks the model, pipeline, sampler, and parameters itself, using the tools above plus curated node/pipeline references
 - **Server-side validation** of every graph before queueing: unknown class types, missing required inputs, dangling links, out-of-range link slots, and bad COMBO values are all caught with precise `ERROR:` lines; type mismatches and missing sink nodes are `WARNING:`s
@@ -149,6 +150,16 @@ Open it in a browser or fetch it with any HTTP client. On execution failure you 
 | `comfy_run_graph` | `graph`, `timeout_seconds?` (default 600) | `/view` URLs per output file on success; refusal with errors if invalid; execution-error messages; `prompt_id` on timeout; sends `/interrupt` on abort |
 | `comfy_prompt_status` | `prompt_id` | `QUEUED` / `RUNNING` / `SUCCESS` / `ERROR` / `UNKNOWN` plus execution-error messages and output URLs — use after a `TIMEOUT` or `ABORTED` |
 | `comfy_list_models` | `type?` ∈ `checkpoint`, `lora`, `vae`, `upscale_model`, `clip`, `unet`, `embeddings` | Filenames grouped by type from `GET /models/{folder}` (tries version-dependent candidate folders, e.g. `unet` → `diffusion_models`; falls back to loader-node COMBO widgets on old servers) |
+| `comfy_upload_image` | `paths` (1–10 local files or http(s) URLs), `overwrite?` | Uploads images to the server's `input/` dir via `POST /upload/image`; returns the stored filename per input — use that exact string in the `LoadImage` `image` widget. Without `overwrite`, a same-named file gets a suffixed name (`cat (1).png`) and that suffixed name is what you reference |
+
+### Attachments and image inputs
+
+Paste or attach an image to your chat message and the extension saves it to a local temp file (content-hashed, pruned after 7 days) and injects the path into the conversation. To use it in a graph — img2img source, ControlNet reference, inpaint mask, upscale source — upload it first:
+
+```
+comfy_upload_image { "paths": ["/tmp/pi-comfyui-images/<hash>.png"] }
+→ OK: ... -> uploaded as "cat.png" ... — use "cat.png" in the LoadImage 'image' widget
+```
 
 | Command | Effect |
 |---|---|
