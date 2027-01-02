@@ -12,6 +12,11 @@ import { dirname, join } from "node:path";
 
 process.env.COMFYUI_URL = "http://comfy.test:8188";
 process.env.COMFYUI_API_KEY = "secret-key";
+// keep URL persistence inside the test sandbox, never the real ~/.pi
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as pathJoin } from "node:path";
+process.env.COMFYUI_URL_FILE = pathJoin(mkdtempSync(pathJoin(tmpdir(), "comfy-urlfile-")), "url.txt");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const exampleGraph = JSON.parse(readFileSync(join(here, "../examples/txt2img.api.json"), "utf8"));
@@ -656,6 +661,38 @@ test("before_agent_start persists attached images and injects their paths", asyn
 	// non-user message -> no injection
 	const ret2 = await events["before_agent_start"]({ messageType: "assistant", images: [{ data: b64 }] });
 	assert.equal(ret2, undefined);
+});
+
+test("comfy_status reports URL, reachability, and node count", async () => {
+	resetState();
+	const up = await call("comfy_status", {});
+	assert.match(up.content[0].text, /server URL: http:\/\/comfy\.test:8188/);
+	assert.match(up.content[0].text, /reachable: true/);
+	assert.match(up.content[0].text, /cached nodes: \d+/);
+	assert.match(up.content[0].text, /extension's own connection/);
+	assert.equal(up.details.url, "http://comfy.test:8188");
+	assert.equal(up.details.reachable, true);
+	state.serverDown = true;
+	await commands["comfy-refresh"].handler("", ctx); // drop the warm cache
+	const down = await call("comfy_status", {});
+	assert.match(down.content[0].text, /reachable: false/);
+	assert.match(down.content[0].text, /last error: /);
+	assert.equal(down.details.reachable, false);
+	state.serverDown = false;
+});
+
+test("/comfy-init persists the URL so new sessions start on the right server", async () => {
+	resetState();
+	const { readFileSync, rmSync } = await import("node:fs");
+	await commands["comfy-init"].handler("http://persisted-server:5555", ctx);
+	assert.equal(readFileSync(process.env.COMFYUI_URL_FILE!, "utf8").trim(), "http://persisted-server:5555");
+	// failed init does NOT overwrite the persisted URL
+	state.serverDown = true;
+	await commands["comfy-init"].handler("http://down-server:1", ctx);
+	assert.equal(readFileSync(process.env.COMFYUI_URL_FILE!, "utf8").trim(), "http://persisted-server:5555");
+	state.serverDown = false;
+	await commands["comfy-init"].handler("http://comfy.test:8188", ctx); // restore
+	rmSync(process.env.COMFYUI_URL_FILE!, { force: true });
 });
 
 test("/comfy-init against an unreachable server reports error and sets unreachable", async () => {

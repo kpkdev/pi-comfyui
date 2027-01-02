@@ -13,17 +13,31 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { readFile, mkdir, writeFile, stat, readdir, unlink } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { createHash } from "node:crypto";
 
 // ---------------------------------------------------------------------------
 // Configuration and module state
 // ---------------------------------------------------------------------------
 
-// Mutable so /comfy-init can retarget the extension at runtime; the COMFYUI_URL
-// env var only provides the initial value.
-let COMFYUI_URL = (process.env.COMFYUI_URL ?? "http://127.0.0.1:8188").replace(/\/+$/, "");
+// The last successful /comfy-init URL is persisted here, so a NEW Pi session
+// starts on the right server instead of falling back to localhost.
+// Precedence: COMFYUI_URL env var > persisted URL > default.
+const URL_PERSIST_FILE = process.env.COMFYUI_URL_FILE ?? join(homedir(), ".pi", "comfyui-url.txt");
+
+function loadPersistedUrl(): string | null {
+	try {
+		const s = readFileSync(URL_PERSIST_FILE, "utf8").trim();
+		return /^https?:\/\/.+/.test(s) ? s : null;
+	} catch {
+		return null;
+	}
+}
+
+// Mutable so /comfy-init can retarget the extension at runtime.
+let COMFYUI_URL = (process.env.COMFYUI_URL ?? loadPersistedUrl() ?? "http://127.0.0.1:8188").replace(/\/+$/, "");
 const COMFYUI_API_KEY = process.env.COMFYUI_API_KEY;
 const CLIENT_ID = "pi-agent";
 const STATUS_KEY = "comfyui";
@@ -149,6 +163,11 @@ async function connectTo(rawUrl: string): Promise<number> {
 	COMFYUI_URL = url;
 	objectInfoCache = null;
 	const info = await getObjectInfo(true);
+	try {
+		await writeFile(URL_PERSIST_FILE, url + "\n", "utf8"); // best-effort persistence
+	} catch {
+		// read-only home dir etc. — runtime retarget still works for this session
+	}
 	return Object.keys(info).length;
 }
 
@@ -398,7 +417,8 @@ function executionMessages(messages: unknown): string[] {
 // ---------------------------------------------------------------------------
 
 const WORKFLOW =
-	"Intended workflow: (1) comfy_list_nodes to discover node class names, " +
+	"Intended workflow: (0) if unsure which server the extension is connected to, call comfy_status first, " +
+	"(1) comfy_list_nodes to discover node class names, " +
 	"(2) comfy_node_details on the nodes you picked to see their inputs/outputs, " +
 	'(3) write the graph in API format — { "<nodeId>": { class_type: "...", inputs: { widget: value, linkInput: ["<sourceNodeId>", outputSlot] } } } ' +
 	"— NOT the frontend workflow JSON, links are [sourceNodeId, outputSlot] pairs, " +
@@ -803,6 +823,40 @@ export default function comfyuiExtension(pi: ExtensionAPI): void {
 				return fail(`EXECUTION ERROR (prompt_id ${promptId}):\n${body}`, { prompt_id: promptId, status: "error", outputs: [], error: true });
 			}
 			return ok(`RUNNING (prompt_id ${promptId})`, { prompt_id: promptId, status: "running", outputs: [] });
+		},
+	});
+
+	// -- Tool: comfy_status -------------------------------------------------------
+	pi.registerTool({
+		name: "comfy_status",
+		label: "ComfyUI Status",
+		description:
+			"Report which ComfyUI server THIS extension is currently connected to: the configured URL " +
+			"(COMFYUI_URL env var, the persisted /comfy-init target, or the localhost default), whether it is " +
+			"reachable right now, the cached node count, and the last connection error if any. Call this before " +
+			"reasoning about connectivity: the extension's connection may differ from what the user's shell can reach " +
+			"(e.g. extension -> LAN IP while a shell curl to 127.0.0.1 is refused). Use /comfy-init <url> to change it. " +
+			WORKFLOW,
+		parameters: Type.Object({}),
+		async execute() {
+			let reachable = false;
+			let nodeCount = objectInfoCache ? Object.keys(objectInfoCache).length : 0;
+			let lastError: string | undefined;
+			try {
+				const info = await getObjectInfo();
+				nodeCount = Object.keys(info).length;
+				reachable = true;
+			} catch (e) {
+				lastError = errorText(e);
+			}
+			const lines = [
+				`server URL: ${COMFYUI_URL}`,
+				`reachable: ${reachable}`,
+				`cached nodes: ${nodeCount}`,
+				...(lastError ? [`last error: ${lastError}`] : []),
+				"note: this is the extension's own connection; the user's shell may reach a different address (e.g. localhost vs LAN).",
+			];
+			return ok(lines.join("\n"), { url: COMFYUI_URL, reachable, node_count: nodeCount, last_error: lastError });
 		},
 	});
 

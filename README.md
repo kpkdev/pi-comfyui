@@ -12,7 +12,7 @@ pi:   "Done: http://127.0.0.1:8188/view?filename=ComfyUI_00001_.png&subfolder=&t
 
 ## Features
 
-- **7 LLM tools**: `comfy_list_nodes`, `comfy_node_details`, `comfy_validate_graph`, `comfy_run_graph`, `comfy_prompt_status`, `comfy_list_models`, `comfy_upload_image`
+- **8 LLM tools**: `comfy_list_nodes`, `comfy_node_details`, `comfy_validate_graph`, `comfy_run_graph`, `comfy_prompt_status`, `comfy_list_models`, `comfy_upload_image`, `comfy_status`
 - **Chat image attachments**: images pasted into the chat are saved to local files automatically and their paths are injected into the conversation, ready to upload with `comfy_upload_image` for img2img/ControlNet/inpaint/upscale sources
 - **3 slash commands**: `/comfy <prompt>` — natural-language request entry point (the agent plans and runs it); `/comfy-init <url>` — point the extension at your ComfyUI server without restarting Pi; `/comfy-refresh` — re-fetch the node list (picks up newly installed custom nodes)
 - **Bundled `comfyui` skill** (`skills/comfyui/`) — teaches the model to turn plain-language requests ("make a picture of a cat") into the right workflow: it picks the model, pipeline, sampler, and parameters itself, using the tools above plus curated node/pipeline references
@@ -151,6 +151,7 @@ Open it in a browser or fetch it with any HTTP client. On execution failure you 
 | `comfy_prompt_status` | `prompt_id` | `QUEUED` / `RUNNING` / `SUCCESS` / `ERROR` / `UNKNOWN` plus execution-error messages and output URLs — use after a `TIMEOUT` or `ABORTED` |
 | `comfy_list_models` | `type?` ∈ `checkpoint`, `lora`, `vae`, `upscale_model`, `clip`, `unet`, `embeddings` | Filenames grouped by type from `GET /models/{folder}` (tries version-dependent candidate folders, e.g. `unet` → `diffusion_models`; falls back to loader-node COMBO widgets on old servers) |
 | `comfy_upload_image` | `paths` (1–10 local files or http(s) URLs), `overwrite?` | Uploads images to the server's `input/` dir via `POST /upload/image`; returns the stored filename per input — use that exact string in the `LoadImage` `image` widget. Without `overwrite`, a same-named file gets a suffixed name (`cat (1).png`) and that suffixed name is what you reference |
+| `comfy_status` | none | The server URL this extension is connected to, live reachability, cached node count, last error — call before reasoning about connectivity discrepancies between tools and the user's shell |
 
 ### Attachments and image inputs
 
@@ -164,7 +165,7 @@ comfy_upload_image { "paths": ["/tmp/pi-comfyui-images/<hash>.png"] }
 | Command | Effect |
 |---|---|
 | `/comfy <prompt>` | Injects the prompt as a user message routed to the `comfyui` skill — the agent picks model/pipeline/params, builds + validates the graph, runs it, and returns image URLs. This is the "just tell it what you want" entry point |
-| `/comfy-init <url>` | Validates the URL, switches the server, clears the node cache, re-fetches `/object_info`, notifies and updates the status line. Without arguments, shows the current URL. Invalid URLs are rejected and keep the previous server |
+| `/comfy-init <url>` | Validates the URL, switches the server, clears the node cache, re-fetches `/object_info`, notifies and updates the status line, and **persists the URL to `~/.pi/comfyui-url.txt` so new Pi sessions start on the same server**. Without arguments, shows the current URL. Invalid URLs are rejected and keep the previous server |
 | `/comfy-refresh` | Clears the node cache, re-fetches `/object_info`, notifies with the node count (or the error) and updates the status line |
 
 ## Validation rules
@@ -191,7 +192,7 @@ comfy_upload_image { "paths": ["/tmp/pi-comfyui-images/<hash>.png"] }
 
 | Setting | Where | Default |
 |---|---|---|
-| Server URL | `COMFYUI_URL` env var, overridable at runtime with `/comfy-init <url>` | `http://127.0.0.1:8188` |
+| Server URL | `COMFYUI_URL` env var > persisted `/comfy-init` target (`~/.pi/comfyui-url.txt`) > runtime `/comfy-init <url>` | `http://127.0.0.1:8188` |
 | API key | `COMFYUI_API_KEY` env var | none (no `Authorization` header) |
 | Client ID | fixed in code | `pi-agent` |
 
